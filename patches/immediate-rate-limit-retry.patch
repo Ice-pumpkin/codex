@@ -1,13 +1,21 @@
 diff --git a/codex-rs/codex-api/src/api_bridge.rs b/codex-rs/codex-api/src/api_bridge.rs
-index 4a65ddcd4..fbffaba6a 100644
+index dadd9280687427fb40e6681340f303656ace905e..0c283de5f500b0685b900ee124ee31ce836e5b78 100644
 --- a/codex-rs/codex-api/src/api_bridge.rs
 +++ b/codex-rs/codex-api/src/api_bridge.rs
-@@ -20,6 +20,23 @@ use http::HeaderMap;
+@@ -20,6 +20,31 @@ use http::HeaderMap;
  use serde::Deserialize;
  use serde_json::Value;
  
-+fn parse_resettable_rate_limit_quota_error(error: &Value) -> Option<DateTime<Utc>> {
++pub(crate) fn parse_resettable_rate_limit_quota_error(error: &Value) -> Option<DateTime<Utc>> {
 +    if error.get("type").and_then(Value::as_str) != Some("rate_limit_error") {
++        return None;
++    }
++    // Some gateways label a resettable quota as invalid_prompt. Require the
++    // quota metadata below and keep unrelated provider error codes terminal.
++    if !matches!(
++        error.get("code").and_then(Value::as_str),
++        None | Some("invalid_prompt" | "rate_limit_exceeded" | "slow_down" | "quota_exceeded")
++    ) {
 +        return None;
 +    }
 +    if !error
@@ -26,7 +34,7 @@ index 4a65ddcd4..fbffaba6a 100644
  pub fn map_api_error(err: ApiError) -> CodexErr {
      let retry_after = match &err {
          ApiError::Retryable { retry_after, .. }
-@@ -138,6 +155,18 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
+@@ -142,6 +167,18 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                  let body_text = body.unwrap_or_default();
                  let parsed_body = serde_json::from_str::<Value>(&body_text).ok();
                  let provider_error = parsed_body.as_ref().and_then(|body| body.get("error"));
@@ -46,7 +54,7 @@ index 4a65ddcd4..fbffaba6a 100644
                      return map_api_error_details(error);
                  }
 diff --git a/codex-rs/codex-api/src/api_bridge_tests.rs b/codex-rs/codex-api/src/api_bridge_tests.rs
-index 99bd0bc14..359297e73 100644
+index e49d5ddb4647e3ad046d71761707bddc09779459..9b57201680065cbc30c9f233c3aec7c50d1b06c4 100644
 --- a/codex-rs/codex-api/src/api_bridge_tests.rs
 +++ b/codex-rs/codex-api/src/api_bridge_tests.rs
 @@ -5,6 +5,41 @@ use codex_protocol::protocol::CodexErrorInfo;
@@ -92,31 +100,11 @@ index 99bd0bc14..359297e73 100644
  fn map_api_error_maps_server_overloaded() {
      let err = map_api_error(ApiError::ServerOverloaded { retry_after: None });
 diff --git a/codex-rs/codex-api/src/sse/responses.rs b/codex-rs/codex-api/src/sse/responses.rs
-index eafc92dd6..9ce833e2a 100644
+index 5cf63ecd7ddec858b9e6038eefbd040832a98be5..35bf7a3129b8cd323edd83664810946098dacd33 100644
 --- a/codex-rs/codex-api/src/sse/responses.rs
 +++ b/codex-rs/codex-api/src/sse/responses.rs
-@@ -1,4 +1,5 @@
- use super::responses_error::parse_failed_response;
-+use super::responses_error::parse_resettable_rate_limit_error;
- use crate::common::ReasoningRemovalReason;
- use crate::common::ResponseEvent;
- use crate::common::ResponseStream;
-@@ -402,6 +403,13 @@ pub fn process_responses_event(
- ) -> std::result::Result<Option<ResponseEvent>, ResponsesEventError> {
-     match event.kind.as_str() {
-         "error" => {
-+            if let Some(error) = event
-+                .error
-+                .as_ref()
-+                .and_then(parse_resettable_rate_limit_error)
-+            {
-+                return Err(ResponsesEventError::Api(error));
-+            }
-             if let Some(error) =
-                 parse_terminal_provider_error(event.error.as_ref(), /*status*/ None)
-             {
-@@ -1250,6 +1258,34 @@ mod tests {
-         assert_matches!(events[0], Err(ApiError::QuotaExceeded));
+@@ -1285,6 +1285,34 @@ mod tests {
+         }
      }
  
 +    #[tokio::test]
@@ -151,53 +139,45 @@ index eafc92dd6..9ce833e2a 100644
      async fn cyber_policy_error_is_fatal() {
          let raw_error = r#"{"type":"response.failed","sequence_number":3,"response":{"id":"resp_fatal_cyber","object":"response","created_at":1759771626,"status":"failed","background":false,"error":{"code":"cyber_policy","message":"This request was flagged for cyber policy."},"incomplete_details":null}}"#;
 diff --git a/codex-rs/codex-api/src/sse/responses_error.rs b/codex-rs/codex-api/src/sse/responses_error.rs
-index b16822c14..9f67688ec 100644
+index 90b88bc0c902ed5abb529716d1d3ee8668dfb959..d40a79a6c170a64ff64a8a3f48d91f7db5fe57b6 100644
 --- a/codex-rs/codex-api/src/sse/responses_error.rs
 +++ b/codex-rs/codex-api/src/sse/responses_error.rs
-@@ -4,6 +4,7 @@
+@@ -1,6 +1,7 @@
+ //! Classifies failed Responses events and their retry advice.
+ //! Only rate-limit codes derive retry delays from plaintext messages.
+ 
++use crate::api_bridge::parse_resettable_rate_limit_quota_error;
  use crate::error::ApiError;
  use crate::error::parse_terminal_provider_error;
  use crate::responses_headers::json_headers_to_http_headers;
-+use chrono::DateTime;
- use codex_http_client::RetryAfter;
- use codex_protocol::protocol::MisalignmentErrorDetails;
- use serde::Deserialize;
-@@ -29,6 +30,9 @@ pub(super) fn parse_failed_response(response: Option<Value>) -> ApiError {
-         .and_then(|error| error.get("headers"))
-         .and_then(Value::as_object)
-         .and_then(|headers| RetryAfter::from_headers(&json_headers_to_http_headers(headers)));
-+    if let Some(error) = error.and_then(parse_resettable_rate_limit_error) {
+@@ -33,6 +34,9 @@ pub(super) fn parse_error_event(
+     error: Option<&Value>,
+     headers: Option<&Value>,
+ ) -> Option<ApiError> {
++    if let Some(error) = error.and_then(|error| parse_resettable_rate_limit_error(error, headers)) {
++        return Some(error);
++    }
+     if let Some(error) = parse_terminal_provider_error(error, /*status*/ None) {
+         return Some(error);
+     }
+@@ -55,6 +59,9 @@ pub(super) fn parse_error_event(
+ pub(super) fn parse_failed_response(response: Option<Value>) -> ApiError {
+     let error = response.as_ref().and_then(|response| response.get("error"));
+     let retry_after_header = retry_after_header(error.and_then(|error| error.get("headers")));
++    if let Some(error) = error.and_then(|error| parse_resettable_rate_limit_error(error, None)) {
 +        return error;
 +    }
      if let Some(error) = parse_terminal_provider_error(error, /*status*/ None) {
          return error;
      }
-@@ -104,6 +108,38 @@ pub(super) fn parse_failed_response(response: Option<Value>) -> ApiError {
+@@ -92,6 +99,20 @@ pub(super) fn parse_failed_response(response: Option<Value>) -> ApiError {
      }
  }
  
-+pub(super) fn parse_resettable_rate_limit_error(error: &Value) -> Option<ApiError> {
-+    if error.get("type").and_then(Value::as_str) != Some("rate_limit_error") {
-+        return None;
-+    }
-+    if !error
-+        .get("limit_type")
-+        .and_then(Value::as_str)
-+        .is_some_and(|limit_type| limit_type.to_ascii_lowercase().contains("quota"))
-+    {
-+        return None;
-+    }
-+    let is_resettable = error
-+        .get("reset_time")
-+        .and_then(Value::as_str)
-+        .is_some_and(|reset_time| DateTime::parse_from_rfc3339(reset_time).is_ok());
-+    if !is_resettable {
-+        return None;
-+    }
-+    let retry_after = error
-+        .get("headers")
-+        .and_then(Value::as_object)
-+        .and_then(|headers| RetryAfter::from_headers(&json_headers_to_http_headers(headers)));
++fn parse_resettable_rate_limit_error(error: &Value, headers: Option<&Value>) -> Option<ApiError> {
++    parse_resettable_rate_limit_quota_error(error)?;
++    let retry_after =
++        retry_after_header(error.get("headers")).or_else(|| retry_after_header(headers));
 +    Some(ApiError::RateLimitExceeded {
 +        message: error
 +            .get("message")
@@ -212,7 +192,7 @@ index b16822c14..9f67688ec 100644
      let re = rate_limit_regex();
      if let Some(message) = &err.message
 diff --git a/codex-rs/core/src/responses_retry.rs b/codex-rs/core/src/responses_retry.rs
-index 79238cb0c..76bededb7 100644
+index 963ffb40b6ebfb83a413d15b95066226009d6d16..99d0d2749557d6315749b54447cc1c14c0125ebe 100644
 --- a/codex-rs/core/src/responses_retry.rs
 +++ b/codex-rs/core/src/responses_retry.rs
 @@ -1,6 +1,6 @@
@@ -232,7 +212,7 @@ index 79238cb0c..76bededb7 100644
  const INITIAL_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(5);
  const MAX_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(60);
  
-@@ -44,6 +46,7 @@ pub(crate) fn is_terminal_sampling_outcome(error: &CodexErr) -> bool {
+@@ -45,6 +47,7 @@ pub(crate) fn is_terminal_sampling_outcome(error: &CodexErr) -> bool {
  
  pub(crate) struct ResponsesStreamRetryState {
      retries: u64,
@@ -240,7 +220,7 @@ index 79238cb0c..76bededb7 100644
      connection_retries: u64,
      connection_retry_delay: Duration,
  }
-@@ -52,6 +55,7 @@ impl Default for ResponsesStreamRetryState {
+@@ -53,6 +56,7 @@ impl Default for ResponsesStreamRetryState {
      fn default() -> Self {
          Self {
              retries: 0,
@@ -248,7 +228,7 @@ index 79238cb0c..76bededb7 100644
              connection_retries: 0,
              connection_retry_delay: INITIAL_CONNECTION_RETRY_DELAY,
          }
-@@ -98,6 +102,37 @@ pub(crate) async fn handle_response_stream_error(
+@@ -99,6 +103,37 @@ pub(crate) async fn handle_response_stream_error(
          ResponsesStreamRequest::Sampling => RetryOperation::Sampling,
          ResponsesStreamRequest::RemoteCompactionV2 => RetryOperation::RemoteCompactionV2,
      };
@@ -286,7 +266,7 @@ index 79238cb0c..76bededb7 100644
      let retry_count = retry_state.retries.saturating_add(1);
      let Some(delay) = err.retry_delay(retry_count) else {
          return Err(err);
-@@ -223,6 +258,59 @@ fn log_retry(
+@@ -221,6 +256,59 @@ fn log_retry(
      }
  }
  
@@ -347,7 +327,7 @@ index 79238cb0c..76bededb7 100644
  #[path = "responses_retry_tests.rs"]
  mod tests;
 diff --git a/codex-rs/core/src/responses_retry_tests.rs b/codex-rs/core/src/responses_retry_tests.rs
-index 65aa29397..fbdb7d363 100644
+index 65aa29397c5f5524116b0b9f932ab3719e1ed488..fbdb7d36318507498854cd575f1321c2fd2e86d4 100644
 --- a/codex-rs/core/src/responses_retry_tests.rs
 +++ b/codex-rs/core/src/responses_retry_tests.rs
 @@ -1,18 +1,86 @@
@@ -438,18 +418,18 @@ index 65aa29397..fbdb7d363 100644
  async fn sampling_retry_logs_stream_error_context() {
      let (_session, turn_context) = make_session_and_context().await;
 diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
-index fd555b57e..b44f700fa 100644
+index 5fd0f02a38cd68084bf501cc90f2daa6e4ef7a09..79be16b54c41232fa6f86967568b9b9ef85e2607 100644
 --- a/codex-rs/core/src/session/turn.rs
 +++ b/codex-rs/core/src/session/turn.rs
-@@ -42,6 +42,7 @@ use crate::responses_metadata::CodexResponsesRequestKind;
+@@ -44,6 +44,7 @@ use crate::responses_metadata::CodexResponsesRequestKind;
  use crate::responses_retry::ResponsesStreamRequest;
  use crate::responses_retry::ResponsesStreamRetryState;
  use crate::responses_retry::handle_response_stream_error;
 +use crate::responses_retry::is_retryable_usage_limit;
  use crate::responses_retry::is_terminal_sampling_outcome;
- use crate::session::PreviousTurnSettings;
- use crate::session::TurnInput;
-@@ -2093,11 +2094,15 @@ async fn run_sampling_request(
+ use crate::rollout_budget::ResponseWork;
+ use crate::rollout_budget::TurnWork;
+@@ -2281,11 +2282,15 @@ async fn run_sampling_request(
                      return Err(err);
                  }
                  CodexErrorDetails::UsageLimitReached(e) => {
@@ -467,7 +447,7 @@ index fd555b57e..b44f700fa 100644
                  CodexErrorDetails::Fatal(_) => return Err(err),
                  _ if is_terminal_sampling_outcome(&err) => return Err(err),
 diff --git a/codex-rs/core/tests/suite/retry_after.rs b/codex-rs/core/tests/suite/retry_after.rs
-index c2b1d6c9b..2cf65298c 100644
+index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c035a412a 100644
 --- a/codex-rs/core/tests/suite/retry_after.rs
 +++ b/codex-rs/core/tests/suite/retry_after.rs
 @@ -50,6 +50,27 @@ const FIRST_RETRY_MAX_DELAY: Duration = Duration::from_millis(220);
@@ -1073,7 +1053,7 @@ index c2b1d6c9b..2cf65298c 100644
      wait_for_turn_completion(&test).await;
  
      assert_eq!(response_mock.requests().len(), 2);
-@@ -1735,7 +1981,7 @@ async fn websocket_connection_limit_retries_with_local_backoff() -> Result<()> {
+@@ -1743,7 +1989,7 @@ async fn websocket_connection_limit_retries_with_local_backoff() -> Result<()> {
  
  /// WebSocket failed-event headers take precedence over plaintext during an allowed retry.
  #[tokio::test(flavor = "current_thread")]
@@ -1082,7 +1062,7 @@ index c2b1d6c9b..2cf65298c 100644
      skip_if_no_network!(Ok(()));
  
      let mut telemetry = RetryTelemetryCapture::install();
-@@ -1777,17 +2023,16 @@ async fn websocket_failed_event_uses_header_over_plaintext_retry_after() -> Resu
+@@ -1785,17 +2031,16 @@ async fn websocket_failed_event_uses_header_over_plaintext_retry_after() -> Resu
      submit_user_input(&test, "retry the rate-limited websocket stream").await?;
  
      let retry = telemetry.next_retry().await;
@@ -1102,7 +1082,7 @@ index c2b1d6c9b..2cf65298c 100644
      wait_for_turn_completion(&test).await;
  
      let connections = server.connections();
-@@ -1879,7 +2124,7 @@ async fn websocket_upgrade_rejection_uses_retry_after() -> Result<()> {
+@@ -1889,7 +2134,7 @@ async fn websocket_upgrade_rejection_uses_retry_after() -> Result<()> {
  
  /// Wrapped websocket rate limits honor nested advice.
  #[tokio::test(flavor = "current_thread")]
@@ -1111,7 +1091,7 @@ index c2b1d6c9b..2cf65298c 100644
      skip_if_no_network!(Ok(()));
  
      let mut telemetry = RetryTelemetryCapture::install();
-@@ -1923,7 +2168,7 @@ async fn websocket_error_uses_nested_retry_after() -> Result<()> {
+@@ -1933,7 +2178,7 @@ async fn websocket_error_uses_nested_retry_after() -> Result<()> {
      assert_eq!(warmup.body_json()["generate"].as_bool(), Some(false));
      submit_user_input(&test, "recover from the websocket error").await?;
      let retry = telemetry.next_retry().await;
@@ -1120,7 +1100,7 @@ index c2b1d6c9b..2cf65298c 100644
      assert_eq!(
          (
              retry.attempt,
-@@ -1932,7 +2177,7 @@ async fn websocket_error_uses_nested_retry_after() -> Result<()> {
+@@ -1942,7 +2187,7 @@ async fn websocket_error_uses_nested_retry_after() -> Result<()> {
          ),
          (1, "stream", "sampling")
      );
@@ -1129,7 +1109,7 @@ index c2b1d6c9b..2cf65298c 100644
      wait_for_turn_completion(&test).await;
      assert_eq!(
          server
-@@ -1951,32 +2196,39 @@ async fn websocket_error_uses_nested_retry_after() -> Result<()> {
+@@ -1961,32 +2206,39 @@ async fn websocket_error_uses_nested_retry_after() -> Result<()> {
      Ok(())
  }
  
@@ -1185,7 +1165,7 @@ index c2b1d6c9b..2cf65298c 100644
          })
          .build_with_websocket_server(&server)
          .await?;
-@@ -1987,37 +2239,26 @@ async fn websocket_rate_limit_without_retry_after_is_terminal() -> Result<()> {
+@@ -1997,37 +2249,26 @@ async fn websocket_rate_limit_without_retry_after_is_terminal() -> Result<()> {
      assert_eq!(warmup.body_json()["generate"].as_bool(), Some(false));
      submit_user_input(&test, "surface the headerless websocket rate limit").await?;
  
