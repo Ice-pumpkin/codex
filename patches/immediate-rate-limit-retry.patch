@@ -571,7 +571,7 @@ index 2062c98..a467ac0 100644
                  CodexErrorDetails::Fatal(_) => return Err(err),
                  _ if is_terminal_sampling_outcome(&err) => return Err(err),
 diff --git a/codex-rs/core/tests/suite/retry_after.rs b/codex-rs/core/tests/suite/retry_after.rs
-index 55090d7..0a9efcd 100644
+index 55090d7..e6384da 100644
 --- a/codex-rs/core/tests/suite/retry_after.rs
 +++ b/codex-rs/core/tests/suite/retry_after.rs
 @@ -8,6 +8,7 @@ use codex_http_client::Request;
@@ -1433,3 +1433,14 @@ index 55090d7..0a9efcd 100644
      assert_eq!(
          telemetry.events.try_recv(),
          Err(mpsc::error::TryRecvError::Empty)
+@@ -2048,9 +2365,8 @@ async fn websocket_rate_limit_without_retry_after_is_terminal() -> Result<()> {
+     Ok(())
+ }
+ 
+-/// A long first overload or rate-limit wait must be visible and interruptible.
++/// A long first overload wait must be visible and interruptible.
+ #[test_case::test_case(503, "server_is_overloaded", CodexErrorInfo::ServerOverloaded; "overload")]
+-#[test_case::test_case(429, "rate_limit_exceeded", CodexErrorInfo::ResponseStreamDisconnected { http_status_code: Some(429) }; "rate_limit")]
+ #[tokio::test]
+ async fn websocket_reports_first_long_retry(
+     status: u16,
