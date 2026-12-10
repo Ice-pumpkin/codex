@@ -191,8 +191,101 @@ index 90b88bc0c902ed5abb529716d1d3ee8668dfb959..d40a79a6c170a64ff64a8a3f48d91f7d
  fn try_parse_retry_delay(err: &Error) -> Option<Duration> {
      let re = rate_limit_regex();
      if let Some(message) = &err.message
+diff --git a/codex-rs/codex-client/src/retry.rs b/codex-rs/codex-client/src/retry.rs
+index b10fa50794de347b73a76c83d0b6b36e055a7842..ac44780a4b8b0f24a1f7821d75d8a3e3ec582f0b 100644
+--- a/codex-rs/codex-client/src/retry.rs
++++ b/codex-rs/codex-client/src/retry.rs
+@@ -56,6 +56,7 @@ pub fn backoff(base: Duration, attempt: u64) -> Duration {
+ pub enum RetryOperation {
+     HttpRequest,
+     Sampling,
++    LocalCompaction,
+     RemoteCompactionV2,
+ }
+ 
+@@ -66,6 +67,7 @@ macro_rules! record_retry {
+         let (layer, operation) = match $operation {
+             $crate::RetryOperation::HttpRequest => ("http", "request"),
+             $crate::RetryOperation::Sampling => ("stream", "sampling"),
++            $crate::RetryOperation::LocalCompaction => ("stream", "local_compaction"),
+             $crate::RetryOperation::RemoteCompactionV2 => ("stream", "remote_compaction_v2"),
+         };
+ 
+diff --git a/codex-rs/core/src/compact.rs b/codex-rs/core/src/compact.rs
+index eb04dc2570c8358ebde213381f4ed923e8d539c3..02b99c4ad9864ecaca9cafe8822338aeebb3af6f 100644
+--- a/codex-rs/core/src/compact.rs
++++ b/codex-rs/core/src/compact.rs
+@@ -24,6 +24,9 @@ use crate::hook_runtime::run_post_compact_hooks;
+ use crate::hook_runtime::run_pre_compact_hooks;
+ use crate::responses_metadata::CodexResponsesMetadata;
+ use crate::responses_metadata::CompactionTurnMetadata;
++use crate::responses_retry::ResponsesStreamRequest;
++use crate::responses_retry::ResponsesStreamRetryState;
++use crate::responses_retry::handle_response_stream_error;
+ use crate::session::FileAudioDurations;
+ use crate::session::RequestEffortUsage;
+ use crate::session::session::Session;
+@@ -45,7 +48,6 @@ use codex_context_fragments::set_annotated_content;
+ use codex_context_fragments::truncate_annotated_text;
+ use codex_history::CodexHarnessMetadata;
+ use codex_history::ResponseItemEnvelope;
+-use codex_http_client::RetryAfter;
+ use codex_protocol::ResponseItemId;
+ use codex_protocol::error::CodexErr;
+ use codex_protocol::error::CodexErrorDetails;
+@@ -303,7 +305,7 @@ async fn run_compact_task_inner_impl(
+     }
+ 
+     let max_retries = turn_context.provider.info().stream_max_retries();
+-    let mut retries = 0;
++    let mut retry_state = ResponsesStreamRetryState::default();
+     // Reuse one client session so turn-scoped state (sticky routing and websocket incremental
+     // request tracking) survives retries within this compact turn.
+     let mut client_session = sess.services.model_client.new_session();
+@@ -363,30 +365,25 @@ async fn run_compact_task_inner_impl(
+                         "Context window exceeded while compacting; removing oldest history item. Error: {e}"
+                     );
+                     history.remove_first_item();
+-                    retries = 0;
++                    retry_state = ResponsesStreamRetryState::default();
+                     continue;
+                 }
+                 sess.set_total_tokens_full(turn_context.as_ref()).await;
+                 return Err(e);
+             }
+-            Err(e) if retries < max_retries => {
+-                retries += 1;
+-                let Some(delay) = e.retry_delay(retries) else {
+-                    return Err(e);
+-                };
+-                let retry_after = e.retry_after();
+-                sess.notify_stream_error(
+-                    turn_context.as_ref(),
+-                    format!("Reconnecting... {retries}/{max_retries}"),
++            Err(e) => {
++                handle_response_stream_error(
++                    &mut retry_state,
++                    max_retries,
+                     e,
++                    &mut client_session,
++                    &sess,
++                    &step_context,
++                    ResponsesStreamRequest::LocalCompaction,
+                 )
+-                .await;
+-                let retry_at = retry_after
+-                    .map(RetryAfter::deadline)
+-                    .unwrap_or_else(|| tokio::time::Instant::now() + delay);
+-                tokio::time::sleep_until(retry_at).await;
++                .or_cancel(&step_context.turn_cancellation)
++                .await??;
+             }
+-            Err(e) => return Err(e),
+         }
+     };
+ 
 diff --git a/codex-rs/core/src/responses_retry.rs b/codex-rs/core/src/responses_retry.rs
-index 963ffb40b6ebfb83a413d15b95066226009d6d16..99d0d2749557d6315749b54447cc1c14c0125ebe 100644
+index 963ffb40b6ebfb83a413d15b95066226009d6d16..ddf7dca16b455ac433f38a81c51f66f34f06d34c 100644
 --- a/codex-rs/core/src/responses_retry.rs
 +++ b/codex-rs/core/src/responses_retry.rs
 @@ -1,6 +1,6 @@
@@ -203,7 +296,7 @@ index 963ffb40b6ebfb83a413d15b95066226009d6d16..99d0d2749557d6315749b54447cc1c14
  
  use std::time::Duration;
  
-@@ -20,6 +20,8 @@ use codex_protocol::protocol::WarningEvent;
+@@ -20,12 +20,15 @@ use codex_protocol::protocol::WarningEvent;
  use tokio::time::Instant;
  use tracing::warn;
  
@@ -212,7 +305,14 @@ index 963ffb40b6ebfb83a413d15b95066226009d6d16..99d0d2749557d6315749b54447cc1c14
  const INITIAL_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(5);
  const MAX_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(60);
  
-@@ -45,6 +47,7 @@ pub(crate) fn is_terminal_sampling_outcome(error: &CodexErr) -> bool {
+ #[derive(Debug, Clone, Copy)]
+ pub(crate) enum ResponsesStreamRequest {
+     Sampling,
++    LocalCompaction,
+     RemoteCompactionV2,
+ }
+ 
+@@ -45,6 +48,7 @@ pub(crate) fn is_terminal_sampling_outcome(error: &CodexErr) -> bool {
  
  pub(crate) struct ResponsesStreamRetryState {
      retries: u64,
@@ -220,7 +320,7 @@ index 963ffb40b6ebfb83a413d15b95066226009d6d16..99d0d2749557d6315749b54447cc1c14
      connection_retries: u64,
      connection_retry_delay: Duration,
  }
-@@ -53,6 +56,7 @@ impl Default for ResponsesStreamRetryState {
+@@ -53,6 +57,7 @@ impl Default for ResponsesStreamRetryState {
      fn default() -> Self {
          Self {
              retries: 0,
@@ -228,8 +328,11 @@ index 963ffb40b6ebfb83a413d15b95066226009d6d16..99d0d2749557d6315749b54447cc1c14
              connection_retries: 0,
              connection_retry_delay: INITIAL_CONNECTION_RETRY_DELAY,
          }
-@@ -99,6 +103,37 @@ pub(crate) async fn handle_response_stream_error(
+@@ -97,8 +102,40 @@ pub(crate) async fn handle_response_stream_error(
+     }
+     let operation = match request {
          ResponsesStreamRequest::Sampling => RetryOperation::Sampling,
++        ResponsesStreamRequest::LocalCompaction => RetryOperation::LocalCompaction,
          ResponsesStreamRequest::RemoteCompactionV2 => RetryOperation::RemoteCompactionV2,
      };
 +    // Keep quota retries independent so a later transport failure still has its normal budget.
@@ -266,10 +369,22 @@ index 963ffb40b6ebfb83a413d15b95066226009d6d16..99d0d2749557d6315749b54447cc1c14
      let retry_count = retry_state.retries.saturating_add(1);
      let Some(delay) = err.retry_delay(retry_count) else {
          return Err(err);
-@@ -221,6 +256,59 @@ fn log_retry(
-     }
- }
- 
+@@ -218,7 +255,69 @@ fn log_retry(
+                 "remote compaction v2 stream failed; retrying request after delay"
+             );
+         }
++        ResponsesStreamRequest::LocalCompaction => {
++            warn!(
++                turn_id = %turn_context.sub_id,
++                retries,
++                max_retries,
++                compact_error = %err,
++                "local compaction stream failed; retrying request after delay"
++            );
++        }
++    }
++}
++
 +pub(crate) fn is_retryable_usage_limit(err: &CodexErr) -> bool {
 +    let CodexErrorDetails::UsageLimitReached(error) = err.details() else {
 +        return false;
@@ -317,15 +432,13 @@ index 963ffb40b6ebfb83a413d15b95066226009d6d16..99d0d2749557d6315749b54447cc1c14
 +fn rate_limit_retry_delay(retries: u64) -> Duration {
 +    if retries == 0 {
 +        return Duration::ZERO;
-+    }
+     }
 +    Duration::from_secs(1)
 +        .saturating_mul(1_u32 << retries.saturating_sub(1).min(6) as u32)
 +        .min(MAX_RATE_LIMIT_RETRY_DELAY)
-+}
-+
+ }
+ 
  #[cfg(test)]
- #[path = "responses_retry_tests.rs"]
- mod tests;
 diff --git a/codex-rs/core/src/responses_retry_tests.rs b/codex-rs/core/src/responses_retry_tests.rs
 index 65aa29397c5f5524116b0b9f932ab3719e1ed488..fbdb7d36318507498854cd575f1321c2fd2e86d4 100644
 --- a/codex-rs/core/src/responses_retry_tests.rs
@@ -447,10 +560,18 @@ index 5fd0f02a38cd68084bf501cc90f2daa6e4ef7a09..79be16b54c41232fa6f86967568b9b9e
                  CodexErrorDetails::Fatal(_) => return Err(err),
                  _ if is_terminal_sampling_outcome(&err) => return Err(err),
 diff --git a/codex-rs/core/tests/suite/retry_after.rs b/codex-rs/core/tests/suite/retry_after.rs
-index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c035a412a 100644
+index db97144d5f9e25a35b3c02936afeb5c499f82c64..22d40f192550f915275f89c48f5ebacfa446d7ff 100644
 --- a/codex-rs/core/tests/suite/retry_after.rs
 +++ b/codex-rs/core/tests/suite/retry_after.rs
-@@ -50,6 +50,27 @@ const FIRST_RETRY_MAX_DELAY: Duration = Duration::from_millis(220);
+@@ -8,6 +8,7 @@ use codex_http_client::Request;
+ use codex_http_client::RetryAfter;
+ use codex_http_client::TransportError;
+ use codex_login::CodexAuth;
++use codex_model_provider_info::built_in_model_providers;
+ use codex_models_manager::bundled_models_response;
+ use codex_protocol::protocol::CodexErrorInfo;
+ use codex_protocol::protocol::EventMsg;
+@@ -50,6 +51,27 @@ const FIRST_RETRY_MAX_DELAY: Duration = Duration::from_millis(220);
  const SECOND_RETRY_MIN_DELAY: Duration = Duration::from_millis(360);
  const SECOND_RETRY_MAX_DELAY: Duration = Duration::from_millis(440);
  
@@ -478,7 +599,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
  #[derive(Debug, PartialEq, Eq)]
  pub(super) struct RetryTelemetryEvent {
      attempt: u64,
-@@ -341,9 +362,9 @@ async fn responses_http_uses_retry_after() -> Result<()> {
+@@ -341,9 +363,9 @@ async fn responses_http_uses_retry_after() -> Result<()> {
      Ok(())
  }
  
@@ -490,7 +611,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
      skip_if_no_network!(Ok(()));
  
      let mut telemetry = RetryTelemetryCapture::install();
-@@ -371,17 +392,16 @@ async fn responses_http_429_uses_retry_after() -> Result<()> {
+@@ -371,17 +393,16 @@ async fn responses_http_429_uses_retry_after() -> Result<()> {
  
      submit_user_input(&test, "retry the rate-limited request").await?;
      let retry = telemetry.next_retry().await;
@@ -510,7 +631,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
      loop {
          match wait_for_event(&test.codex, |_| true).await {
              EventMsg::Error(error) => panic!("unexpected terminal error: {error:?}"),
-@@ -400,6 +420,226 @@ async fn responses_http_429_uses_retry_after() -> Result<()> {
+@@ -400,6 +421,226 @@ async fn responses_http_429_uses_retry_after() -> Result<()> {
      Ok(())
  }
  
@@ -737,7 +858,89 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
  /// Check backoff without a live server or tracing events coordinating the retry loop.
  #[tokio::test(start_paused = true)]
  async fn http_retry_backoff_exhausts_attempts() {
-@@ -686,9 +926,9 @@ async fn compact_v2_uses_retry_after() -> Result<()> {
+@@ -615,6 +856,81 @@ async fn responses_http_504_preserves_status_after_stream_retry() -> Result<()>
+     Ok(())
+ }
+ 
++/// Local compaction retries resettable quota errors even when ordinary stream retries are disabled.
++#[tokio::test(flavor = "current_thread")]
++async fn local_compaction_http_quota_retries_immediately() -> Result<()> {
++    skip_if_no_network!(Ok(()));
++
++    let mut telemetry = RetryTelemetryCapture::install();
++    let server = responses::start_mock_server().await;
++    let response_mock = responses::mount_response_sequence(
++        &server,
++        vec![
++            responses::sse_response(responses::sse(vec![
++                responses::ev_response_created("seed"),
++                responses::ev_completed("seed"),
++            ])),
++            ResponseTemplate::new(400)
++                .insert_header("Retry-After", "14400")
++                .set_body_json(json!({
++                    "error": {
++                        "type": "rate_limit_error",
++                        "code": "invalid_prompt",
++                        "limit_type": "daily_quota",
++                        "current": 17.17,
++                        "limit": 17.0,
++                        "reset_time": "2026-11-13T16:00:00Z",
++                        "message": "Daily quota exceeded. Resets at midnight."
++                    }
++                })),
++            responses::sse_response(responses::sse(vec![
++                responses::ev_response_created("recovered-compact"),
++                responses::ev_assistant_message("compact-summary", "Recovered summary"),
++                responses::ev_completed("recovered-compact"),
++            ])),
++        ],
++    )
++    .await;
++    let mut provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
++    provider.name = "OpenAI-compatible test provider".to_string();
++    provider.base_url = Some(format!("{}/v1", server.uri()));
++    provider.supports_websockets = false;
++    let test = test_codex()
++        .with_config(move |config| {
++            config.model_provider = provider;
++            config.model_provider.request_max_retries = Some(0);
++            config.model_provider.stream_max_retries = Some(0);
++        })
++        .build(&server)
++        .await?;
++
++    test.submit_turn("seed history for local compaction")
++        .await?;
++    test.codex.submit(Op::Compact).await?;
++    let retry = telemetry.next_retry().await;
++    assert_eq!(
++        retry,
++        RetryTelemetryEvent {
++            attempt: 1,
++            delay: Duration::ZERO,
++            layer: "stream".into(),
++            operation: "local_compaction".into(),
++        }
++    );
++    wait_for_retry(&mut telemetry, &retry).await;
++    wait_for_turn_completion(&test).await;
++
++    let requests = response_mock.requests();
++    assert_eq!(requests.len(), 3);
++    assert!(
++        requests[1..]
++            .iter()
++            .all(|request| request.inputs_of_type("compaction_trigger").is_empty()),
++        "expected local compaction requests"
++    );
++    Ok(())
++}
++
+ /// Remote compaction v2 uses the upstream header before another HTTP request.
+ #[tokio::test(flavor = "current_thread")]
+ async fn compact_v2_uses_retry_after() -> Result<()> {
+@@ -686,9 +1002,9 @@ async fn compact_v2_uses_retry_after() -> Result<()> {
      Ok(())
  }
  
@@ -749,7 +952,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
      skip_if_no_network!(Ok(()));
  
      let mut telemetry = RetryTelemetryCapture::install();
-@@ -731,12 +971,11 @@ async fn compact_v2_stream_failure_uses_local_backoff_despite_retry_after() -> R
+@@ -731,12 +1047,11 @@ async fn compact_v2_stream_failure_uses_local_backoff_despite_retry_after() -> R
  
      test.codex.submit(Op::Compact).await?;
      let retry = telemetry.next_retry().await;
@@ -763,7 +966,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
              layer: "stream".into(),
              operation: "remote_compaction_v2".into(),
          }
-@@ -761,9 +1000,9 @@ async fn compact_v2_stream_failure_uses_local_backoff_despite_retry_after() -> R
+@@ -761,9 +1076,9 @@ async fn compact_v2_stream_failure_uses_local_backoff_despite_retry_after() -> R
      Ok(())
  }
  
@@ -775,7 +978,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
      skip_if_no_network!(Ok(()));
  
      let mut telemetry = RetryTelemetryCapture::install();
-@@ -785,6 +1024,13 @@ async fn compact_v2_stream_failure_without_retry_after_exhausts_stream_retries()
+@@ -785,6 +1100,13 @@ async fn compact_v2_stream_failure_without_retry_after_exhausts_stream_retries()
                  "rate_limit_exceeded",
                  "Rate limit exceeded.",
              )),
@@ -789,7 +992,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
          ],
      )
      .await;
-@@ -800,46 +1046,32 @@ async fn compact_v2_stream_failure_without_retry_after_exhausts_stream_retries()
+@@ -800,46 +1122,32 @@ async fn compact_v2_stream_failure_without_retry_after_exhausts_stream_retries()
  
      test.codex.submit(Op::Compact).await?;
      let retry = telemetry.next_retry().await;
@@ -849,7 +1052,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
      for request in &requests[1..] {
          assert_eq!(request.path(), "/v1/responses");
          assert!(
-@@ -855,11 +1087,19 @@ async fn compact_v2_stream_failure_without_retry_after_exhausts_stream_retries()
+@@ -855,11 +1163,19 @@ async fn compact_v2_stream_failure_without_retry_after_exhausts_stream_retries()
      Ok(())
  }
  
@@ -872,7 +1075,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
      error_header: Option<&str>,
      message: &str,
  ) -> Result<()> {
-@@ -908,17 +1148,16 @@ async fn compact_v2_rate_limit_uses_server_advice(
+@@ -908,17 +1224,16 @@ async fn compact_v2_rate_limit_uses_server_advice(
  
      test.codex.submit(Op::Compact).await?;
      let retry = telemetry.next_retry().await;
@@ -892,7 +1095,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
      wait_for_turn_completion(&test).await;
  
      let requests = response_mock.requests();
-@@ -1047,9 +1286,9 @@ async fn compact_v2_overload_without_retry_after_exhausts_request_retries() -> R
+@@ -1047,9 +1362,9 @@ async fn compact_v2_overload_without_retry_after_exhausts_request_retries() -> R
      Ok(())
  }
  
@@ -904,7 +1107,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
      skip_if_no_network!(Ok(()));
  
      let mut telemetry = RetryTelemetryCapture::install();
-@@ -1096,12 +1335,11 @@ async fn sse_failure_uses_local_backoff_despite_retry_after() -> Result<()> {
+@@ -1096,12 +1411,11 @@ async fn sse_failure_uses_local_backoff_despite_retry_after() -> Result<()> {
  
      submit_user_input(&test, "retry the rate-limited stream").await?;
      let retry = telemetry.next_retry().await;
@@ -918,7 +1121,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
              layer: "stream".into(),
              operation: "sampling".into(),
          }
-@@ -1117,11 +1355,11 @@ async fn sse_failure_uses_local_backoff_despite_retry_after() -> Result<()> {
+@@ -1117,11 +1431,11 @@ async fn sse_failure_uses_local_backoff_despite_retry_after() -> Result<()> {
      Ok(())
  }
  
@@ -932,7 +1135,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
      skip_if_no_network!(Ok(()));
  
      let mut telemetry = RetryTelemetryCapture::install();
-@@ -1139,6 +1377,10 @@ async fn sse_failure_without_retry_after_exhausts_stream_retries(code: &str) ->
+@@ -1139,6 +1453,10 @@ async fn sse_failure_without_retry_after_exhausts_stream_retries(code: &str) ->
                  code,
                  "Rate limit exceeded.",
              )),
@@ -943,7 +1146,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
          ],
      )
      .await;
-@@ -1150,50 +1392,46 @@ async fn sse_failure_without_retry_after_exhausts_stream_retries(code: &str) ->
+@@ -1150,50 +1468,46 @@ async fn sse_failure_without_retry_after_exhausts_stream_retries(code: &str) ->
          .build_with_auto_env(&server)
          .await?;
  
@@ -1015,7 +1218,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
      assert_eq!(
          telemetry.events.try_recv(),
          Err(mpsc::error::TryRecvError::Empty)
-@@ -1202,7 +1440,7 @@ async fn sse_failure_without_retry_after_exhausts_stream_retries(code: &str) ->
+@@ -1202,7 +1516,7 @@ async fn sse_failure_without_retry_after_exhausts_stream_retries(code: &str) ->
      Ok(())
  }
  
@@ -1024,7 +1227,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
  #[test_case::test_case("rate_limit_exceeded", Some("1"), "Rate limit exceeded. Try again in 4 seconds."; "azure_style_header")]
  #[test_case::test_case("rate_limit_exceeded", None, "Rate limit exceeded. Try again in 1 second."; "azure_style_plaintext")]
  #[test_case::test_case("slow_down", Some("1"), "Please try again in 4.000s."; "slow_down_fractional_header")]
-@@ -1248,17 +1486,25 @@ async fn sse_failure_uses_server_advice(
+@@ -1248,17 +1562,25 @@ async fn sse_failure_uses_server_advice(
  
      submit_user_input(&test, "retry after the server's advice").await?;
      let retry = telemetry.next_retry().await;
@@ -1053,7 +1256,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
      wait_for_turn_completion(&test).await;
  
      assert_eq!(response_mock.requests().len(), 2);
-@@ -1743,7 +1989,7 @@ async fn websocket_connection_limit_retries_with_local_backoff() -> Result<()> {
+@@ -1743,7 +2065,7 @@ async fn websocket_connection_limit_retries_with_local_backoff() -> Result<()> {
  
  /// WebSocket failed-event headers take precedence over plaintext during an allowed retry.
  #[tokio::test(flavor = "current_thread")]
@@ -1062,7 +1265,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
      skip_if_no_network!(Ok(()));
  
      let mut telemetry = RetryTelemetryCapture::install();
-@@ -1785,17 +2031,16 @@ async fn websocket_failed_event_uses_header_over_plaintext_retry_after() -> Resu
+@@ -1785,17 +2107,16 @@ async fn websocket_failed_event_uses_header_over_plaintext_retry_after() -> Resu
      submit_user_input(&test, "retry the rate-limited websocket stream").await?;
  
      let retry = telemetry.next_retry().await;
@@ -1082,7 +1285,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
      wait_for_turn_completion(&test).await;
  
      let connections = server.connections();
-@@ -1889,7 +2134,7 @@ async fn websocket_upgrade_rejection_uses_retry_after() -> Result<()> {
+@@ -1889,7 +2210,7 @@ async fn websocket_upgrade_rejection_uses_retry_after() -> Result<()> {
  
  /// Wrapped websocket rate limits honor nested advice.
  #[tokio::test(flavor = "current_thread")]
@@ -1091,7 +1294,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
      skip_if_no_network!(Ok(()));
  
      let mut telemetry = RetryTelemetryCapture::install();
-@@ -1933,7 +2178,7 @@ async fn websocket_error_uses_nested_retry_after() -> Result<()> {
+@@ -1933,7 +2254,7 @@ async fn websocket_error_uses_nested_retry_after() -> Result<()> {
      assert_eq!(warmup.body_json()["generate"].as_bool(), Some(false));
      submit_user_input(&test, "recover from the websocket error").await?;
      let retry = telemetry.next_retry().await;
@@ -1100,7 +1303,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
      assert_eq!(
          (
              retry.attempt,
-@@ -1942,7 +2187,7 @@ async fn websocket_error_uses_nested_retry_after() -> Result<()> {
+@@ -1942,7 +2263,7 @@ async fn websocket_error_uses_nested_retry_after() -> Result<()> {
          ),
          (1, "stream", "sampling")
      );
@@ -1109,7 +1312,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
      wait_for_turn_completion(&test).await;
      assert_eq!(
          server
-@@ -1961,32 +2206,39 @@ async fn websocket_error_uses_nested_retry_after() -> Result<()> {
+@@ -1961,32 +2282,39 @@ async fn websocket_error_uses_nested_retry_after() -> Result<()> {
      Ok(())
  }
  
@@ -1165,7 +1368,7 @@ index db97144d5f9e25a35b3c02936afeb5c499f82c64..38eb70e8561ff49193ea8792b474895c
          })
          .build_with_websocket_server(&server)
          .await?;
-@@ -1997,37 +2249,26 @@ async fn websocket_rate_limit_without_retry_after_is_terminal() -> Result<()> {
+@@ -1997,37 +2325,26 @@ async fn websocket_rate_limit_without_retry_after_is_terminal() -> Result<()> {
      assert_eq!(warmup.body_json()["generate"].as_bool(), Some(false));
      submit_user_input(&test, "surface the headerless websocket rate limit").await?;
  
