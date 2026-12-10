@@ -54,7 +54,7 @@ index dadd9280687427fb40e6681340f303656ace905e..0c283de5f500b0685b900ee124ee31ce
                      return map_api_error_details(error);
                  }
 diff --git a/codex-rs/codex-api/src/api_bridge_tests.rs b/codex-rs/codex-api/src/api_bridge_tests.rs
-index e49d5ddb4647e3ad046d71761707bddc09779459..9b57201680065cbc30c9f233c3aec7c50d1b06c4 100644
+index e49d5ddb4647e3ad046d71761707bddc09779459..ef5cfd26fff179b168ba7ac21bfb78622a95f8ad 100644
 --- a/codex-rs/codex-api/src/api_bridge_tests.rs
 +++ b/codex-rs/codex-api/src/api_bridge_tests.rs
 @@ -5,6 +5,41 @@ use codex_protocol::protocol::CodexErrorInfo;
@@ -66,7 +66,7 @@ index e49d5ddb4647e3ad046d71761707bddc09779459..9b57201680065cbc30c9f233c3aec7c5
 +    let body = serde_json::json!({
 +        "error": {
 +            "type": "rate_limit_error",
-+            "message": "5�]5�P:+�u���S�w^~)�u $17.1704 USD *��y��yۧu���v: $17.0000 USD)5�N 202;�u���t1;�u���H1;�u���e 00:00:00 (Asia/Shanghai)+�u���M�w^~)�v",
++            "message": "Daily quota exceeded: current $17.1704 USD (limit: $17.0000 USD). Resets at 2026-11-14 00:00:00 (Asia/Shanghai)",
 +            "code": "invalid_prompt",
 +            "limit_type": "daily_quota",
 +            "current": 17.1704,
