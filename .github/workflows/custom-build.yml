@@ -52,7 +52,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_TAG: ${{ inputs.upstream_tag }}
-          REBUILD: ${{ inputs.rebuild || (github.event_name == 'push' && (contains(github.event.head_commit.modified, 'patches/immediate-rate-limit-retry.patch') || contains(github.event.head_commit.modified, 'patches/upstream-tag.txt') || contains(github.event.head_commit.added, 'patches/upstream-tag.txt'))) }}
+          REBUILD: ${{ inputs.rebuild || github.event_name == 'push' }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         shell: bash
         run: |
@@ -60,7 +60,7 @@ jobs:
 
           if [[ -n "$REQUESTED_TAG" ]]; then
             upstream_tag="$REQUESTED_TAG"
-          elif [[ "$GITHUB_EVENT_NAME" == push && "$REBUILD" == true ]]; then
+          elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
             upstream_tag="$(curl -fsSL \
               "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/patches/upstream-tag.txt" \
               | tr -d '[:space:]')"
