@@ -200,7 +200,7 @@ index 90b88bc..d40a79a 100644
      let re = rate_limit_regex();
      if let Some(message) = &err.message
 diff --git a/codex-rs/core/src/responses_retry.rs b/codex-rs/core/src/responses_retry.rs
-index e52c7f3..60e4c29 100644
+index e52c7f3..23cf0ed 100644
 --- a/codex-rs/core/src/responses_retry.rs
 +++ b/codex-rs/core/src/responses_retry.rs
 @@ -25,6 +25,8 @@ use http::StatusCode;
@@ -228,7 +228,7 @@ index e52c7f3..60e4c29 100644
              connection_retries: 0,
              connection_retry_delay: INITIAL_CONNECTION_RETRY_DELAY,
          }
-@@ -111,6 +115,37 @@ pub(crate) async fn handle_response_stream_error(
+@@ -111,6 +115,38 @@ pub(crate) async fn handle_response_stream_error(
              (RetryOperation::RemoteCompactionV2, Some(phase))
          }
      };
@@ -243,11 +243,12 @@ index e52c7f3..60e4c29 100644
 +        let delay = rate_limit_retry_delay(retry_state.rate_limit_retries);
 +        retry_state.rate_limit_retries = retry_state.rate_limit_retries.saturating_add(1);
 +        let attempt = retry_state.rate_limit_retries;
++        let error_kind: &'static str = CodexErrKind::from(&err).into();
 +        warn!(
 +            turn_id = %turn_context.sub_id,
 +            attempt,
 +            ?delay,
-+            error_kind = %CodexErrKind::from(&err),
++            error_kind,
 +            "quota limit reached; retrying automatically"
 +        );
 +        sess.notify_stream_error(
@@ -266,7 +267,7 @@ index e52c7f3..60e4c29 100644
      let retry_count = retry_state.retries.saturating_add(1);
      let Some(delay) = err.retry_delay(retry_count) else {
          return Err(err);
-@@ -248,6 +283,59 @@ fn log_retry(
+@@ -248,6 +284,59 @@ fn log_retry(
      );
  }
  
