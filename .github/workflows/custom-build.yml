@@ -289,12 +289,16 @@ jobs:
         working-directory: codex-rs
         env:
           RUST_MIN_STACK: "16777216"
+          CARGO_TARGET_DIR: ${{ runner.temp }}/codex-host-tests
+          CARGO_INCREMENTAL: "0"
         shell: bash
         run: |
           cargo test -p codex-core --test all retry_after:: --no-fail-fast
           cargo test -p codex-core --lib responses_retry::tests::
           cargo test -p codex-api --lib map_api_error_maps_resettable_quota_rate_limit_error
           cargo test -p codex-api --lib resettable_quota_rate_limit_error_with_invalid_prompt_code_is_retryable
+          # Host test binaries are not inputs to the musl release.
+          cargo clean --target-dir "$CARGO_TARGET_DIR"
 
       - name: Configure the Rusty V8 build inputs
         env:
@@ -357,7 +361,22 @@ jobs:
           LIBSQLITE3_FLAGS: ${{ runner.os == 'Windows' && 'SQLITE_DISABLE_INTRINSIC' || '' }}
           STABLE_GIT_COMMIT: ${{ needs.resolve.outputs.upstream_sha }}
         shell: bash
-        run: cargo build --target "$CODEX_TARGET" --release --bin codex
+        run: |
+          set -euo pipefail
+          build=(cargo build --target "$CODEX_TARGET" --release --bin codex)
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export CARGO_BUILD_JOBS=2 CMAKE_BUILD_PARALLEL_LEVEL=2
+            export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_DEBUG=0
+            df -h "$CARGO_TARGET_DIR"
+            free -h
+            # Keep memory and I/O samples even if the runner dies before time reports.
+            vmstat -w -t 60 &
+            sampler=$!
+            trap 'kill "$sampler" 2>/dev/null || true; df -h "$CARGO_TARGET_DIR"' EXIT
+            /usr/bin/time -v "${build[@]}"
+          else
+            exec "${build[@]}"
+          fi
 
       - name: Verify the built executable
         working-directory: codex-rs
