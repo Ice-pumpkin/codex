@@ -1,5 +1,5 @@
 diff --git a/codex-rs/codex-api/src/api_bridge.rs b/codex-rs/codex-api/src/api_bridge.rs
-index fbc6daf..5924abf 100644
+index 344f711..3b18380 100644
 --- a/codex-rs/codex-api/src/api_bridge.rs
 +++ b/codex-rs/codex-api/src/api_bridge.rs
 @@ -21,6 +21,31 @@ use codex_protocol::protocol::MisalignmentErrorDetails;
@@ -34,7 +34,7 @@ index fbc6daf..5924abf 100644
  pub fn map_api_error(err: ApiError) -> CodexErr {
      let retry_after = match &err {
          ApiError::Retryable { retry_after, .. }
-@@ -147,6 +172,18 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
+@@ -143,6 +168,18 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                  let body_text = body.unwrap_or_default();
                  let parsed_body = serde_json::from_str::<Value>(&body_text).ok();
                  let provider_error = parsed_body.as_ref().and_then(|body| body.get("error"));
@@ -199,112 +199,11 @@ index 90b88bc..d40a79a 100644
  fn try_parse_retry_delay(err: &Error) -> Option<Duration> {
      let re = rate_limit_regex();
      if let Some(message) = &err.message
-diff --git a/codex-rs/codex-client/src/retry.rs b/codex-rs/codex-client/src/retry.rs
-index b10fa50..ac44780 100644
---- a/codex-rs/codex-client/src/retry.rs
-+++ b/codex-rs/codex-client/src/retry.rs
-@@ -56,6 +56,7 @@ pub fn backoff(base: Duration, attempt: u64) -> Duration {
- pub enum RetryOperation {
-     HttpRequest,
-     Sampling,
-+    LocalCompaction,
-     RemoteCompactionV2,
- }
- 
-@@ -66,6 +67,7 @@ macro_rules! record_retry {
-         let (layer, operation) = match $operation {
-             $crate::RetryOperation::HttpRequest => ("http", "request"),
-             $crate::RetryOperation::Sampling => ("stream", "sampling"),
-+            $crate::RetryOperation::LocalCompaction => ("stream", "local_compaction"),
-             $crate::RetryOperation::RemoteCompactionV2 => ("stream", "remote_compaction_v2"),
-         };
- 
-diff --git a/codex-rs/core/src/compact.rs b/codex-rs/core/src/compact.rs
-index 41d0b4b..60d6ad0 100644
---- a/codex-rs/core/src/compact.rs
-+++ b/codex-rs/core/src/compact.rs
-@@ -25,6 +25,9 @@ use crate::hook_runtime::run_post_compact_hooks;
- use crate::hook_runtime::run_pre_compact_hooks;
- use crate::responses_metadata::CodexResponsesMetadata;
- use crate::responses_metadata::CompactionTurnMetadata;
-+use crate::responses_retry::ResponsesStreamRequest;
-+use crate::responses_retry::ResponsesStreamRetryState;
-+use crate::responses_retry::handle_response_stream_error;
- use crate::session::FileAudioDurations;
- use crate::session::RequestEffortUsage;
- use crate::session::session::Session;
-@@ -46,7 +49,6 @@ use codex_context_fragments::set_annotated_content;
- use codex_context_fragments::truncate_annotated_text;
- use codex_history::CodexHarnessMetadata;
- use codex_history::ResponseItemEnvelope;
--use codex_http_client::RetryAfter;
- use codex_protocol::ResponseItemId;
- use codex_protocol::error::CodexErr;
- use codex_protocol::error::CodexErrorDetails;
-@@ -304,7 +306,7 @@ async fn run_compact_task_inner_impl(
-     }
- 
-     let max_retries = turn_context.provider.info().stream_max_retries();
--    let mut retries = 0;
-+    let mut retry_state = ResponsesStreamRetryState::default();
-     // Reuse one client session so turn-scoped state (sticky routing and websocket incremental
-     // request tracking) survives retries within this compact turn.
-     let mut client_session = sess.services.model_client.new_session();
-@@ -364,30 +366,25 @@ async fn run_compact_task_inner_impl(
-                         "Context window exceeded while compacting; removing oldest history item. Error: {e}"
-                     );
-                     history.remove_first_item();
--                    retries = 0;
-+                    retry_state = ResponsesStreamRetryState::default();
-                     continue;
-                 }
-                 sess.set_total_tokens_full(turn_context.as_ref()).await;
-                 return Err(e);
-             }
--            Err(e) if retries < max_retries => {
--                retries += 1;
--                let Some(delay) = e.retry_delay(retries) else {
--                    return Err(e);
--                };
--                let retry_after = e.retry_after();
--                sess.notify_stream_error(
--                    turn_context.as_ref(),
--                    format!("Reconnecting... {retries}/{max_retries}"),
-+            Err(e) => {
-+                handle_response_stream_error(
-+                    &mut retry_state,
-+                    max_retries,
-                     e,
-+                    &mut client_session,
-+                    &sess,
-+                    &step_context,
-+                    ResponsesStreamRequest::LocalCompaction,
-                 )
--                .await;
--                let retry_at = retry_after
--                    .map(RetryAfter::deadline)
--                    .unwrap_or_else(|| tokio::time::Instant::now() + delay);
--                tokio::time::sleep_until(retry_at).await;
-+                .or_cancel(&step_context.turn_cancellation)
-+                .await??;
-             }
--            Err(e) => return Err(e),
-         }
-     };
- 
 diff --git a/codex-rs/core/src/responses_retry.rs b/codex-rs/core/src/responses_retry.rs
-index 28868ce..50417e6 100644
+index e52c7f3..60e4c29 100644
 --- a/codex-rs/core/src/responses_retry.rs
 +++ b/codex-rs/core/src/responses_retry.rs
-@@ -1,6 +1,6 @@
- //! Shared retry and transport fallback decisions for Responses requests.
- //! Content-filter guidance is recorded for sampling requests before retry decisions.
--//! Server advice controls timing without extending configured retry limits.
-+//! Temporary quota errors retry independently of the ordinary stream retry budget.
- 
- use std::time::Duration;
- 
-@@ -22,6 +22,8 @@ use http::StatusCode;
+@@ -25,6 +25,8 @@ use http::StatusCode;
  use tokio::time::Instant;
  use tracing::warn;
  
@@ -313,15 +212,7 @@ index 28868ce..50417e6 100644
  const LONG_RETRY_WAIT: Duration = Duration::from_secs(10);
  const INITIAL_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(5);
  const MAX_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(60);
-@@ -29,6 +31,7 @@ const MAX_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(60);
- #[derive(Debug, Clone, Copy)]
- pub(crate) enum ResponsesStreamRequest {
-     Sampling,
-+    LocalCompaction,
-     RemoteCompactionV2,
- }
- 
-@@ -48,6 +51,7 @@ pub(crate) fn is_terminal_sampling_outcome(error: &CodexErr) -> bool {
+@@ -53,6 +55,7 @@ pub(crate) fn is_terminal_sampling_outcome(error: &CodexErr) -> bool {
  
  pub(crate) struct ResponsesStreamRetryState {
      retries: u64,
@@ -329,7 +220,7 @@ index 28868ce..50417e6 100644
      connection_retries: u64,
      connection_retry_delay: Duration,
  }
-@@ -56,6 +60,7 @@ impl Default for ResponsesStreamRetryState {
+@@ -61,6 +64,7 @@ impl Default for ResponsesStreamRetryState {
      fn default() -> Self {
          Self {
              retries: 0,
@@ -337,17 +228,15 @@ index 28868ce..50417e6 100644
              connection_retries: 0,
              connection_retry_delay: INITIAL_CONNECTION_RETRY_DELAY,
          }
-@@ -100,8 +105,40 @@ pub(crate) async fn handle_response_stream_error(
-     }
-     let operation = match request {
-         ResponsesStreamRequest::Sampling => RetryOperation::Sampling,
-+        ResponsesStreamRequest::LocalCompaction => RetryOperation::LocalCompaction,
-         ResponsesStreamRequest::RemoteCompactionV2 => RetryOperation::RemoteCompactionV2,
+@@ -111,6 +115,37 @@ pub(crate) async fn handle_response_stream_error(
+             (RetryOperation::RemoteCompactionV2, Some(phase))
+         }
      };
-+    // Keep quota retries independent so a later transport failure still has its normal budget.
++    // Quota retries have their own budget so they do not consume the ordinary
++    // stream retry allowance needed for a later transport or server failure.
 +    let automatic_quota_retry = match err.details() {
 +        CodexErrorDetails::RateLimitExceeded(_) => true,
-+        CodexErrorDetails::RetryLimit(error) => error.status == http::StatusCode::TOO_MANY_REQUESTS,
++        CodexErrorDetails::RetryLimit(error) => error.status == StatusCode::TOO_MANY_REQUESTS,
 +        _ => is_retryable_usage_limit(&err) || is_resettable_quota_payment_error(&err),
 +    };
 +    if automatic_quota_retry {
@@ -358,7 +247,7 @@ index 28868ce..50417e6 100644
 +            turn_id = %turn_context.sub_id,
 +            attempt,
 +            ?delay,
-+            error = %err,
++            error_kind = %CodexErrKind::from(&err),
 +            "quota limit reached; retrying automatically"
 +        );
 +        sess.notify_stream_error(
@@ -371,29 +260,16 @@ index 28868ce..50417e6 100644
 +        )
 +        .await;
 +        codex_client::record_retry!(attempt, delay, operation);
-+        // The caller wraps this future with its cancellation token, including this sleep.
 +        tokio::time::sleep(delay).await;
 +        return Ok(());
 +    }
      let retry_count = retry_state.retries.saturating_add(1);
      let Some(delay) = err.retry_delay(retry_count) else {
          return Err(err);
-@@ -245,7 +282,69 @@ fn log_retry(
-                 "remote compaction v2 stream failed; retrying request after delay"
-             );
-         }
-+        ResponsesStreamRequest::LocalCompaction => {
-+            warn!(
-+                turn_id = %turn_context.sub_id,
-+                retries,
-+                max_retries,
-+                compact_error = %err,
-+                "local compaction stream failed; retrying request after delay"
-+            );
-+        }
-+    }
-+}
-+
+@@ -248,6 +283,59 @@ fn log_retry(
+     );
+ }
+ 
 +pub(crate) fn is_retryable_usage_limit(err: &CodexErr) -> bool {
 +    let CodexErrorDetails::UsageLimitReached(error) = err.details() else {
 +        return false;
@@ -416,7 +292,7 @@ index 28868ce..50417e6 100644
 +    let CodexErrorDetails::UnexpectedStatus(error) = err.details() else {
 +        return false;
 +    };
-+    if error.status != http::StatusCode::PAYMENT_REQUIRED {
++    if error.status != StatusCode::PAYMENT_REQUIRED {
 +        return false;
 +    }
 +    let body = error.body.to_lowercase();
@@ -441,18 +317,20 @@ index 28868ce..50417e6 100644
 +fn rate_limit_retry_delay(retries: u64) -> Duration {
 +    if retries == 0 {
 +        return Duration::ZERO;
-     }
++    }
 +    Duration::from_secs(1)
 +        .saturating_mul(1_u32 << retries.saturating_sub(1).min(6) as u32)
 +        .min(MAX_RATE_LIMIT_RETRY_DELAY)
- }
- 
++}
++
  #[cfg(test)]
+ #[path = "responses_retry_tests.rs"]
+ mod tests;
 diff --git a/codex-rs/core/src/responses_retry_tests.rs b/codex-rs/core/src/responses_retry_tests.rs
-index 33ce59f..f6bb93e 100644
+index 41cfe5a..7cb8d2b 100644
 --- a/codex-rs/core/src/responses_retry_tests.rs
 +++ b/codex-rs/core/src/responses_retry_tests.rs
-@@ -1,14 +1,21 @@
+@@ -1,16 +1,21 @@
  use super::ResponsesStreamRequest;
  use super::ResponsesStreamRetryState;
  use super::handle_response_stream_error;
@@ -464,22 +342,22 @@ index 33ce59f..f6bb93e 100644
  use crate::session::step_context::StepContext;
  use crate::session::tests::make_session_and_context;
 +use chrono::TimeZone;
-+use chrono::Utc;
+ use codex_analytics::CompactionPhase;
  use codex_http_client::RetryAfter;
  use codex_protocol::error::CodexErr;
  use codex_protocol::error::RetryLimitReachedError;
-+use codex_protocol::error::UnexpectedResponseError;
+ use codex_protocol::error::UnexpectedResponseError;
 +use codex_protocol::error::UsageLimitReachedError;
 +use codex_protocol::protocol::RateLimitReachedType;
  use http::StatusCode;
  use std::sync::Arc;
  use std::time::Duration;
-@@ -16,6 +23,66 @@ use tokio::sync::Mutex;
+@@ -18,6 +23,66 @@ use tokio::sync::Mutex;
  use tokio::time::Instant;
  use tracing_test::internal::MockWriter;
  
 +fn usage_limit_error(
-+    resets_at: Option<chrono::DateTime<Utc>>,
++    resets_at: Option<chrono::DateTime<chrono::Utc>>,
 +    rate_limit_reached_type: Option<RateLimitReachedType>,
 +) -> CodexErr {
 +    CodexErr::UsageLimitReached(UsageLimitReachedError {
@@ -494,7 +372,7 @@ index 33ce59f..f6bb93e 100644
 +
 +#[test]
 +fn temporary_usage_limit_retries_beyond_the_stream_budget() {
-+    let reset = Utc.timestamp_opt(4_102_444_800, 0).unwrap();
++    let reset = chrono::Utc.timestamp_opt(4_102_444_800, 0).unwrap();
 +    assert!(is_retryable_usage_limit(&usage_limit_error(
 +        Some(reset),
 +        None
@@ -540,9 +418,9 @@ index 33ce59f..f6bb93e 100644
 +
  // Debug builds also notify on short reconnects. Exercise the release decision directly.
  #[tokio::test(start_paused = true)]
- async fn first_websocket_rate_limit_notice_requires_a_long_sampling_delay() {
+ async fn first_websocket_retry_notice_requires_a_long_server_delay() {
 diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
-index 2062c98..a467ac0 100644
+index 9502dd2..ff70544 100644
 --- a/codex-rs/core/src/session/turn.rs
 +++ b/codex-rs/core/src/session/turn.rs
 @@ -43,6 +43,7 @@ use crate::responses_metadata::CodexResponsesRequestKind;
@@ -553,7 +431,7 @@ index 2062c98..a467ac0 100644
  use crate::responses_retry::is_terminal_sampling_outcome;
  use crate::rollout_budget::ResponseWork;
  use crate::rollout_budget::TurnWork;
-@@ -2291,11 +2292,15 @@ async fn run_sampling_request(
+@@ -2366,11 +2367,15 @@ async fn run_sampling_request(
                      return Err(err);
                  }
                  CodexErrorDetails::UsageLimitReached(e) => {
